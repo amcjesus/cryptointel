@@ -1,66 +1,291 @@
 #!/usr/bin/env python3
-"""Descarrega séries do FRED (no servidor do GitHub, sem CORS) e escreve data/macro.json.
+"""Gera data/macro.json, data/cot.json e data/etf.json no servidor do GitHub (sem CORS).
 
-Requer a variável de ambiente FRED_API_KEY (guardada em GitHub > Settings > Secrets).
-O dashboard lê este ficheiro através de raw.githubusercontent.com.
+Variáveis de ambiente:
+  FRED_API_KEY        (necessária para o macro)
+  SOSOVALUE_API_KEY   (opcional; recurso para ETFs se a Farside bloquear o GitHub)
+
+Cada dataset é independente: se um falhar, os outros são atualizados e o ficheiro
+anterior do que falhou mantém-se. O código de saída é 1 se algum falhar.
 """
-import json, os, sys, time, urllib.parse, urllib.request
+import html.parser, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 
-SERIES = ["WALCL", "WRESBAL", "WTREGEN", "DTWEXBGS", "RRPONTSYD", "DFEDTARL", "DFEDTARU"]
-KEEP = 600  # observações mais recentes por série
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "macro.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, "data")
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/124.0 Safari/537.36")
 
 
-def fetch_series(series_id, key, retries=3):
-    q = urllib.parse.urlencode({
-        "series_id": series_id, "api_key": key, "file_type": "json",
-        "sort_order": "asc", "limit": 100000,
-    })
-    url = "https://api.stlouisfed.org/fred/series/observations?" + q
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def http(url, headers=None, data=None, timeout=30, retries=3):
     last = None
     for attempt in range(retries):
         try:
-            with urllib.request.urlopen(url, timeout=30) as r:
-                payload = json.load(r)
-            if "error_message" in payload:
-                raise RuntimeError(payload["error_message"])
-            rows = []
-            for o in payload.get("observations", []):
-                try:
-                    v = float(o["value"])  # FRED usa "." para valores em falta
-                except (TypeError, ValueError):
-                    continue
-                rows.append({"date": o["date"][:10], "value": v})
-            if not rows:
-                raise RuntimeError("sem observações válidas")
-            return rows[-KEEP:]
+            req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, **(headers or {})})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             last = e
+            if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
+                break  # não vale a pena repetir
             time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"{series_id}: {last}")
+    raise RuntimeError(f"{url.split('?')[0]}: {last}")
 
 
-def main():
+# ------------------------------------------------------------------ MACRO (FRED)
+SERIES = ["WALCL", "WRESBAL", "WTREGEN", "DTWEXBGS", "RRPONTSYD", "DFEDTARL", "DFEDTARU"]
+KEEP = 600
+
+
+def fetch_fred_series(series_id, key):
+    q = urllib.parse.urlencode({"series_id": series_id, "api_key": key, "file_type": "json",
+                                "sort_order": "asc", "limit": 100000})
+    payload = json.loads(http("https://api.stlouisfed.org/fred/series/observations?" + q))
+    if "error_message" in payload:
+        raise RuntimeError(payload["error_message"])
+    rows = []
+    for o in payload.get("observations", []):
+        try:
+            rows.append({"date": o["date"][:10], "value": float(o["value"])})  # "." = em falta
+        except (TypeError, ValueError):
+            continue
+    if not rows:
+        raise RuntimeError("sem observações válidas")
+    return rows[-KEEP:]
+
+
+def build_macro():
     key = os.environ.get("FRED_API_KEY", "").strip()
     if not key:
-        sys.exit("FRED_API_KEY não definida")
+        raise RuntimeError("FRED_API_KEY não definida")
     series, failed = {}, []
     for sid in SERIES:
         try:
-            series[sid] = fetch_series(sid, key)
+            series[sid] = fetch_fred_series(sid, key)
         except Exception as e:  # noqa: BLE001
-            failed.append(str(e))
+            failed.append(f"{sid}: {e}")
     if failed:
-        # Falha visível no GitHub Actions e o ficheiro anterior mantém-se intacto.
-        sys.exit("Falharam séries: " + " | ".join(failed))
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    doc = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "series": series}
-    tmp = OUT + ".tmp"
+        raise RuntimeError(" | ".join(failed))
+    return {"generated_at": now_iso(), "series": series}
+
+
+# ------------------------------------------------------------------ CoT (CFTC)
+CFTC_TEXT_URL = "https://www.cftc.gov/dea/futures/deacmesf.htm"
+CFTC_API_URL = ("https://publicreporting.cftc.gov/resource/6dca-aqww.json?"
+                "cftc_contract_market_code=133741&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=1")
+
+
+def check_cot(n):
+    # as posições long (não comerciais + spreads + comerciais + não reportáveis) têm de somar o open interest
+    long_sum = n["nonCommLong"] + n["spread"] + n["commercialLong"] + n["nonReportLong"]
+    short_sum = n["nonCommShort"] + n["spread"] + n["commercialShort"] + n["nonReportShort"]
+    if long_sum != n["oi"] or short_sum != n["oi"]:
+        raise RuntimeError(f"posições não somam o OI (long {long_sum}, short {short_sum}, OI {n['oi']})")
+    return n
+
+
+def parse_cftc_text(text):
+    i = text.find("Code-133741")
+    if i < 0:
+        raise RuntimeError("bloco BITCOIN (Code-133741) não encontrado")
+    j = text.find("Code-", i + 10)
+    blk = text[i:j if j > 0 else len(text)]
+    d = re.search(r"AS OF (\d{2})/(\d{2})/(\d{2})", blk)
+    oi = re.search(r"OPEN INTEREST:\s+([\d,]+)", blk)
+    c = re.search(r"COMMITMENTS\s*\n\s*([^\n]+)", blk)
+    if not (d and oi and c):
+        raise RuntimeError("formato do relatório CFTC inesperado")
+    vals = [int(t.replace(",", "")) for t in c.group(1).split()]
+    if len(vals) != 9:
+        raise RuntimeError(f"esperava 9 colunas, recebi {len(vals)}")
+    mm, dd, yy = d.groups()
+    keys = ["nonCommLong", "nonCommShort", "spread", "commercialLong", "commercialShort",
+            "_totalLong", "_totalShort", "nonReportLong", "nonReportShort"]
+    n = {k: v for k, v in zip(keys, vals) if not k.startswith("_")}
+    n.update({"date": f"20{yy}-{mm}-{dd}", "oi": int(oi.group(1).replace(",", ""))})
+    return check_cot(n)
+
+
+def parse_cftc_api(rows):
+    if not rows:
+        raise RuntimeError("API CFTC sem linhas")
+    r = rows[0]
+    g = lambda *ks: next(int(float(r[k])) for k in ks if r.get(k) not in (None, ""))  # noqa: E731
+    n = {"date": str(r["report_date_as_yyyy_mm_dd"])[:10], "oi": g("open_interest_all"),
+         "nonCommLong": g("noncomm_positions_long_all"), "nonCommShort": g("noncomm_positions_short_all"),
+         "spread": g("noncomm_postions_spread_all", "noncomm_positions_spread_all"),
+         "commercialLong": g("comm_positions_long_all"), "commercialShort": g("comm_positions_short_all"),
+         "nonReportLong": g("nonrept_positions_long_all"), "nonReportShort": g("nonrept_positions_short_all")}
+    return check_cot(n)
+
+
+def build_cot():
+    errors = []
+    for name, fn in (("relatório oficial CFTC", lambda: parse_cftc_text(http(CFTC_TEXT_URL))),
+                     ("API Socrata CFTC", lambda: parse_cftc_api(json.loads(http(CFTC_API_URL))))):
+        try:
+            n = fn()
+            return {"generated_at": now_iso(), "source": name, **n}
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {e}")
+    raise RuntimeError(" | ".join(errors))
+
+
+# ------------------------------------------------------------------ ETFs
+FARSIDE_URL = "https://farside.co.uk/btc/"
+SOSO_URLS = ["https://openapi.sosovalue.com/openapi/v2/etf/historicalInflowChart",
+             "https://api.sosovalue.xyz/openapi/v2/etf/historicalInflowChart"]
+ETF_TOTAL_LABEL = "Total US Spot BTC ETFs"
+
+
+class _Tables(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self._row, self._cell, self._in_cell = [], None, [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.tables.append([])
+        elif tag == "tr" and self.tables:
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._in_cell, self._cell = True, []
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._in_cell:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._in_cell = False
+        elif tag == "tr" and self._row is not None and self.tables:
+            if self._row:
+                self.tables[-1].append(self._row)
+            self._row = None
+
+    def handle_data(self, data):
+        if self._in_cell:
+            self._cell.append(data)
+
+
+def _num(txt):
+    t = (txt or "").strip().replace(",", "").replace("$", "")
+    if t in ("", "-", "–", "—", "n/a", "N/A"):
+        return None
+    neg = t.startswith("(") and t.endswith(")")
+    try:
+        v = float(t.strip("()"))
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def parse_farside(page):
+    p = _Tables()
+    p.feed(page)
+    for rows in p.tables:
+        head = next((r for r in rows if "IBIT" in r and any(c.lower() == "total" for c in r)), None)
+        if not head:
+            continue
+        funds = [(i, c) for i, c in enumerate(head) if c and c.lower() not in ("date", "total")]
+        ti = next(i for i, c in enumerate(head) if c.lower() == "total")
+        out = []
+        for r in rows:
+            if not r or not re.fullmatch(r"\d{1,2} [A-Za-z]{3} \d{4}", r[0].strip()) or len(r) <= ti:
+                continue
+            total = _num(r[ti])
+            per = {name: _num(r[i]) for i, name in funds if i < len(r)}
+            if total is None:
+                continue
+            d = datetime.strptime(r[0].strip(), "%d %b %Y").date().isoformat()
+            out.append((d, total, per))
+        if out:
+            return sorted(out)
+    raise RuntimeError("tabela de fluxos não encontrada na página (bloqueio ou layout novo)")
+
+
+def etf_from_farside(page):
+    rows = parse_farside(page)
+    good = []
+    for d, total, per in rows:
+        if abs(sum(v for v in per.values() if v is not None) - total) <= 1.5:
+            good.append((d, total, per))
+    if not good or good[-1][0] != rows[-1][0]:
+        raise RuntimeError("último dia da Farside não passa a verificação (soma dos fundos ≠ total)")
+    d, total, per = good[-1]
+    ordered = sorted(((k, v) for k, v in per.items() if v is not None), key=lambda kv: -abs(kv[1]))
+    return {"source": "Farside Investors", "unit": "USD millions", "date": d, "total": total,
+            "hist": [{"date": x[0], "value": x[1]} for x in good[-30:]],
+            "rows": [[ETF_TOTAL_LABEL, total]] + [[k, v] for k, v in ordered]}
+
+
+def etf_from_soso(key):
+    errors = []
+    for url in SOSO_URLS:
+        try:
+            body = json.dumps({"type": "us-btc-spot"}).encode()
+            x = json.loads(http(url, headers={"x-soso-api-key": key, "Content-Type": "application/json"}, data=body))
+            if x.get("code") not in (0, "0"):
+                raise RuntimeError(str(x.get("msg") or "resposta com erro"))
+            lst = x["data"]["list"]
+            pts = sorted(({"date": str(o["date"])[:10], "value": round(float(o["totalNetInflow"]) / 1e6, 2)}
+                          for o in lst if o.get("totalNetInflow") is not None), key=lambda q: q["date"])
+            if not pts:
+                raise RuntimeError("lista vazia")
+            last = pts[-1]
+            return {"source": "SoSoValue (apenas total diário)", "unit": "USD millions", "date": last["date"],
+                    "total": last["value"], "hist": pts[-30:], "rows": [[ETF_TOTAL_LABEL, last["value"]]]}
+        except Exception as e:  # noqa: BLE001
+            errors.append(str(e))
+    raise RuntimeError(" / ".join(errors))
+
+
+def build_etf():
+    errors = []
+    try:
+        d = etf_from_farside(http(FARSIDE_URL, headers={"Accept": "text/html,application/xhtml+xml"}))
+        return {"generated_at": now_iso(), **d}
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"Farside: {e}")
+    key = os.environ.get("SOSOVALUE_API_KEY", "").strip()
+    if key:
+        try:
+            return {"generated_at": now_iso(), **etf_from_soso(key)}
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"SoSoValue: {e}")
+    else:
+        errors.append("SoSoValue: sem SOSOVALUE_API_KEY")
+    raise RuntimeError(" | ".join(errors))
+
+
+# ------------------------------------------------------------------ main
+DATASETS = {"macro": build_macro, "cot": build_cot, "etf": build_etf}
+
+
+def write_json(name, doc):
+    os.makedirs(DATA, exist_ok=True)
+    path = os.path.join(DATA, name + ".json")
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, separators=(",", ":"))
-    os.replace(tmp, OUT)
-    print("OK:", {k: (v[-1]["date"], v[-1]["value"]) for k, v in series.items()})
+    os.replace(tmp, path)
+
+
+def main():
+    status, failed = {}, False
+    for name, fn in DATASETS.items():
+        try:
+            doc = fn()
+            write_json(name, doc)
+            status[name] = {"ok": True, "at": now_iso(), "date": doc.get("date") or doc.get("generated_at")}
+            print("OK  ", name, status[name]["date"])
+        except Exception as e:  # noqa: BLE001
+            failed = True
+            status[name] = {"ok": False, "at": now_iso(), "error": str(e)[:500]}
+            print("FAIL", name, "->", e, file=sys.stderr)
+    write_json("status", {"generated_at": now_iso(), "datasets": status})
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":
