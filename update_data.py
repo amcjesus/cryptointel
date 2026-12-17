@@ -3,7 +3,8 @@
 
 Variáveis de ambiente:
   FRED_API_KEY        (necessária para o macro)
-  SOSOVALUE_API_KEY   (opcional; recurso para ETFs se a Farside bloquear o GitHub)
+  CRYPTOETF_API_KEY   (recomendada para ETFs; chave gratuita em cryptoetf.today)
+  SOSOVALUE_API_KEY   (opcional; segundo recurso para ETFs, só total diário)
 
 Cada dataset é independente: se um falhar, os outros são atualizados e o ficheiro
 anterior do que falhou mantém-se. O código de saída é 1 se algum falhar.
@@ -241,13 +242,72 @@ def etf_from_soso(key):
     raise RuntimeError(" / ".join(errors))
 
 
+CRYPTOETF_BASES = ["https://api.cryptoetf.today/api/v1", "https://api.cryptoetf.today/v1"]
+
+
+def etf_from_cryptoetf(key):
+    """API CryptoETF (chave gratuita; autenticação Bearer). Valores em milhões de USD."""
+    errors = []
+    hdr = {"Authorization": "Bearer " + key, "Accept": "application/json"}
+    for base in CRYPTOETF_BASES:
+        try:
+            x = json.loads(http(base + "/flows/btc", headers=hdr))
+            days = x.get("days") if isinstance(x, dict) else None
+            if not days:
+                raise RuntimeError("resposta sem 'days'")
+            pts = []
+            for d in days:
+                date = str(d["date"])[:10]
+                if datetime.strptime(date, "%Y-%m-%d").weekday() >= 5:
+                    continue  # sem sessões ao fim de semana
+                pts.append({"date": date, "value": round(float(d["netFlowUsdM"]), 2)})
+            pts.sort(key=lambda q: q["date"])
+            if not pts:
+                raise RuntimeError("sem sessões válidas")
+            last = pts[-1]
+            age = (datetime.now(timezone.utc).date() - datetime.strptime(last["date"], "%Y-%m-%d").date()).days
+            if age > 14:
+                raise RuntimeError(f"último dia com {age} dias")
+            rows, detail = [[ETF_TOTAL_LABEL, last["value"]]], "apenas total diário"
+            try:  # detalhe por fundo (se o plano gratuito o permitir)
+                f = json.loads(http(base + "/flows/btc/funds", headers=hdr))
+                day = next(q for q in f["days"] if str(q["date"])[:10] == last["date"])
+                funds = [(str(q["ticker"]), float(q["netFlowUsdM"])) for q in day["funds"]]
+                if funds and abs(sum(v for _, v in funds) - last["value"]) <= 1.5:
+                    rows += [[k, v] for k, v in sorted(funds, key=lambda kv: -abs(kv[1]))]
+                    detail = "por fundo"
+            except Exception:  # noqa: BLE001
+                pass
+            return {"source": f"CryptoETF API ({detail})", "unit": "USD millions", "date": last["date"],
+                    "total": last["value"], "hist": pts[-30:], "rows": rows}
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{base.split('.today')[1]}: {e}")
+    raise RuntimeError(" / ".join(errors))
+
+
+def page_hint(page):
+    m = re.search(r"<title[^>]*>(.*?)</title>", page or "", re.I | re.S)
+    title = " ".join(m.group(1).split())[:60] if m else "sem título"
+    return f"página de {len(page or '')} bytes, título '{title}'"
+
+
 def build_etf():
     errors = []
+    ckey = os.environ.get("CRYPTOETF_API_KEY", "").strip()
+    if ckey:
+        try:
+            return {"generated_at": now_iso(), **etf_from_cryptoetf(ckey)}
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"CryptoETF: {e}")
+    else:
+        errors.append("CryptoETF: sem CRYPTOETF_API_KEY")
+    page = None
     try:
-        d = etf_from_farside(http(FARSIDE_URL, headers={"Accept": "text/html,application/xhtml+xml"}))
+        page = http(FARSIDE_URL, headers={"Accept": "text/html,application/xhtml+xml"})
+        d = etf_from_farside(page)
         return {"generated_at": now_iso(), **d}
     except Exception as e:  # noqa: BLE001
-        errors.append(f"Farside: {e}")
+        errors.append(f"Farside: {e}" + (f" ({page_hint(page)})" if page else ""))
     key = os.environ.get("SOSOVALUE_API_KEY", "").strip()
     if key:
         try:
