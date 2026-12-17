@@ -1,7 +1,7 @@
 name: Atualizar dados (macro, CoT, ETFs)
 on:
   schedule:
-    - cron: "17 */3 * * *"   # de 3 em 3 horas
+    - cron: "17 */3 * * *"
   workflow_dispatch: {}
 permissions:
   contents: write
