@@ -10,7 +10,7 @@ Cada dataset é independente: se um falhar, os outros são atualizados e o fiche
 anterior do que falhou mantém-se. O código de saída é 1 se algum falhar.
 """
 import html.parser, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
@@ -319,17 +319,181 @@ def build_etf():
     raise RuntimeError(" | ".join(errors))
 
 
+# ------------------------------------------------------------------ CALENDÁRIO (FRED)
+# Para cada indicador: chave (= id da série FRED), nome, categoria, impacto, hora ET, regra do período de referência,
+# formato e transformação. As datas de divulgação (futuras incluídas) vêm do calendário de releases do FRED
+# e os valores "atual" e "anterior" das próprias séries, assim que o FRED as publica.
+MESES = ["jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.", "dez."]
+CAL_INDICATORS = [
+    # key, nome ({p} = período), categoria, impacto, hora ET, regra, formato, transformação
+    ("CPIAUCSL", "CPI ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("CPILFESL", "CPI núcleo ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("PAYEMS", "Criação de emprego não agrícola ({p})", "Emprego", 3, "08:30", "prev_month", "diffk", "diff"),
+    ("UNRATE", "Taxa de desemprego ({p})", "Emprego", 3, "08:30", "prev_month", "pctlvl", "lvl"),
+    ("PPIFIS", "PPI ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("PPIFES", "PPI núcleo ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("RSAFS", "Vendas a retalho ({p}) — variação mensal", "Consumo", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("INDPRO", "Produção industrial ({p}) — variação mensal", "Atividade", 2, "09:15", "prev_month", "pctm", "pct"),
+    ("IPMAN", "Produção da indústria transformadora ({p}) — mensal", "Atividade", 1, "09:15", "prev_month", "pctm", "pct"),
+    ("TCU", "Utilização da capacidade instalada ({p})", "Atividade", 1, "09:15", "prev_month", "pctlvl", "lvl"),
+    ("ICSA", "Pedidos iniciais de subsídio de desemprego", "Emprego", 2, "08:30", "week5", "k", "lvl"),
+    ("CCSA", "Pedidos continuados de subsídio de desemprego", "Emprego", 1, "08:30", "week12", "M2", "lvl"),
+    ("HOUST", "Construção iniciada ({p})", "Habitação", 2, "08:30", "prev_month", "M3", "lvl"),
+    ("PERMIT", "Licenças de construção ({p})", "Habitação", 1, "08:30", "prev_month", "M3", "lvl"),
+    ("GACDISA066MSFRBNY", "Índice Empire State ({p})", "Atividade", 2, "08:30", "same_month", "lvl1", "lvl"),
+    ("GACDFSA066MSFRBPHI", "Índice Philly Fed ({p})", "Atividade", 2, "08:30", "same_month", "lvl1", "lvl"),
+    ("UMCSENT", "Sentimento do consumidor Michigan ({p})", "Consumo", 2, "10:00", "same_month", "lvl1", "lvl"),
+    ("DGORDER", "Encomendas de bens duráveis ({p})", "Atividade", 2, "08:30", "prev_month", "pctm", "pct"),
+    ("HSN1F", "Vendas de casas novas ({p})", "Habitação", 2, "10:00", "prev_month", "kthou", "lvl"),
+    ("PCEPI", "Índice PCE ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("PCEPILFE", "PCE núcleo ({p}) — variação mensal", "Inflação", 3, "08:30", "prev_month", "pctm", "pct"),
+    ("A191RL1Q225SBEA", "PIB do {p} (variação anualizada)", "Crescimento", 3, "08:30", "gdp", "pctlvl", "lvl"),
+]
+CAL_BACK_DAYS, CAL_FWD_DAYS = 12, 70
+
+
+def _pt(x, nd):
+    return f"{x:.{nd}f}".replace(".", ",")
+
+
+def fmt_value(x, fmt):
+    if x is None:
+        return None
+    if fmt == "pctm":
+        r = round(x, 1)
+        return "0,0%" if r == 0 else ("+" if r > 0 else "") + _pt(r, 1) + "%"
+    if fmt == "pctlvl":
+        return _pt(x, 1) + "%"
+    if fmt == "lvl1":
+        return _pt(x, 1)
+    if fmt == "k":
+        return f"{x / 1000:.0f} mil"
+    if fmt == "M2":
+        return _pt(x / 1e6, 2) + " M"
+    if fmt == "M3":
+        return _pt(x / 1000, 3) + " M"
+    if fmt == "kthou":
+        return f"{x:.0f} mil"
+    if fmt == "diffk":
+        return ("+" if x > 0 else "") + f"{x:.0f} mil"
+    return _pt(x, 2)
+
+
+def _transform(vals, i, tr):
+    """valor da observação i (ordenadas) segundo a transformação; None se não for possível."""
+    if i < 0 or i >= len(vals):
+        return None
+    if tr == "lvl":
+        return vals[i]
+    if i == 0:
+        return None
+    if tr == "pct":
+        return (vals[i] / vals[i - 1] - 1) * 100 if vals[i - 1] else None
+    if tr == "diff":
+        return vals[i] - vals[i - 1]
+    return None
+
+
+def calendar_ref(rule, d):
+    """data da observação a que a divulgação de `d` se refere, e rótulo do período."""
+    if rule == "prev_month":
+        y, m = (d.year, d.month - 1) if d.month > 1 else (d.year - 1, 12)
+        return datetime(y, m, 1).date(), MESES[m - 1]
+    if rule == "same_month":
+        label = MESES[d.month - 1]
+        return datetime(d.year, d.month, 1).date(), label
+    if rule == "week5":
+        return d - timedelta(days=5), ""
+    if rule == "week12":
+        return d - timedelta(days=12), ""
+    if rule == "gdp":
+        q = (d.month - 1) // 3
+        qn, ref = (4, datetime(d.year - 1, 10, 1).date()) if q == 0 else (q, datetime(d.year, (q - 1) * 3 + 1, 1).date())
+        vint = ["estimativa adiantada", "2.ª estimativa", "3.ª estimativa"][(d.month - 1) % 3]
+        return ref, f"{qn}.º trimestre — {vint}"
+    raise ValueError(rule)
+
+
+def fred_json(path, key, **params):
+    q = urllib.parse.urlencode({**params, "api_key": key, "file_type": "json"})
+    payload = json.loads(http(f"https://api.stlouisfed.org/fred/{path}?{q}"))
+    if isinstance(payload, dict) and "error_message" in payload:
+        raise RuntimeError(payload["error_message"])
+    return payload
+
+
+def build_calendar(today=None):
+    key = os.environ.get("FRED_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("FRED_API_KEY não definida")
+    today = today or datetime.now(timezone.utc).date()
+    lo, hi = today - timedelta(days=CAL_BACK_DAYS), today + timedelta(days=CAL_FWD_DAYS)
+    events, failed = [], []
+    for ikey, name, cat, imp, t, rule, fmt, tr in CAL_INDICATORS:
+        try:
+            obs = fetch_fred_series(ikey, key)
+            dates = [o["date"] for o in obs]
+            vals = [o["value"] for o in obs]
+            rel = fred_json("series/release", key, series_id=ikey)["releases"][0]["id"]
+            rd = fred_json("release/dates", key, release_id=rel, realtime_start=(today - timedelta(days=CAL_BACK_DAYS + 3)).isoformat(),
+                           include_release_dates_with_no_data="true", sort_order="asc", limit=1000)["release_dates"]
+            all_dates = sorted({r["date"] for r in rd})
+            for r in rd:
+                d = datetime.strptime(r["date"], "%Y-%m-%d").date()
+                if not (lo <= d <= hi):
+                    continue
+                ref, label = calendar_ref(rule, d)
+                suffix = ""
+                if ikey == "UMCSENT":  # duas divulgações por mês: a primeira é preliminar, a segunda final
+                    same = [x for x in all_dates if x[:7] == r["date"][:7]]
+                    if len(same) >= 2:
+                        suffix = " — preliminar" if r["date"] == same[0] else " — final"
+                ev_name = name.replace("{p}", label) + suffix
+                ri = dates.index(ref.isoformat()) if ref.isoformat() in dates else -1
+                if ri >= 0 and d <= today:
+                    actual, prev = _transform(vals, ri, tr), _transform(vals, ri - 1, tr)
+                else:  # ainda sem valor: "anterior" = última observação conhecida
+                    actual, prev = None, _transform(vals, len(vals) - 1, tr)
+                events.append({"d": d.isoformat(), "t": t, "key": ikey, "name": ev_name, "cat": cat, "imp": imp,
+                               "actual": fmt_value(actual, fmt), "previous": fmt_value(prev, fmt), "ref": ref.isoformat()})
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{ikey}: {str(e)[:80]}")
+    if len(failed) > len(CAL_INDICATORS) * 0.7 or not events:
+        raise RuntimeError("calendário: demasiadas falhas — " + " | ".join(failed[:6]))
+    events.sort(key=lambda e: (e["d"], e["t"], e["name"]))
+    doc = {"generated_at": now_iso(), "source": "FRED (calendário de releases e séries)", "events": events}
+    if failed:
+        doc["failed"] = failed
+    return doc
+
+
 # ------------------------------------------------------------------ main
-DATASETS = {"macro": build_macro, "cot": build_cot, "etf": build_etf}
+DATASETS = {"macro": build_macro, "cot": build_cot, "etf": build_etf, "calendar": build_calendar}
+
+
+def _strip(o):
+    """remove carimbos de tempo para comparar o conteúdo real"""
+    if isinstance(o, dict):
+        return {k: _strip(v) for k, v in o.items() if k not in ("generated_at", "at")}
+    if isinstance(o, list):
+        return [_strip(x) for x in o]
+    return o
 
 
 def write_json(name, doc):
     os.makedirs(DATA, exist_ok=True)
     path = os.path.join(DATA, name + ".json")
+    try:  # sem alterações reais: não reescreve (evita um commit por execução)
+        with open(path, encoding="utf-8") as f:
+            if _strip(json.load(f)) == _strip(doc):
+                return False
+    except (OSError, ValueError):
+        pass
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, separators=(",", ":"))
     os.replace(tmp, path)
+    return True
 
 
 def main():
@@ -338,8 +502,12 @@ def main():
         try:
             doc = fn()
             write_json(name, doc)
-            status[name] = {"ok": True, "at": now_iso(), "date": doc.get("date") or doc.get("generated_at")}
-            print("OK  ", name, status[name]["date"])
+            status[name] = {"ok": True, "at": now_iso()}
+            if doc.get("date"):
+                status[name]["date"] = doc["date"]
+            if doc.get("failed"):
+                status[name]["warn"] = "; ".join(doc["failed"])[:400]
+            print("OK  ", name, status[name].get("date", ""))
         except Exception as e:  # noqa: BLE001
             failed = True
             status[name] = {"ok": False, "at": now_iso(), "error": str(e)[:500]}
