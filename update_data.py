@@ -422,6 +422,166 @@ def fred_json(path, key, **params):
     return payload
 
 
+# ------------------------------------------------------------------ PREVISÕES E EVENTOS (Forex Factory)
+# Feed semanal público: título, moeda, data (com hora de Nova Iorque), impacto, previsão e anterior (sem valor atual).
+# Limite de pedidos por IP: 429 com Retry-After. Por isso lê-se no máximo de 3 em 3 horas e guarda-se a última leitura.
+FF_URLS = ["https://nfs.faireconomy.media/ff_calendar_thisweek.json", "https://nfs.faireconomy.media/ff_calendar_nextweek.json"]
+FF_UA = "cryptointel-dashboard/1.0 (uso pessoal; GitHub Actions)"
+FF_REFRESH_HOURS = 3
+FF_MAP = [(re.compile(p, re.I), k) for p, k in [
+    (r"^Core CPI m/m", "CPILFESL"), (r"^CPI m/m", "CPIAUCSL"), (r"^Core PPI m/m", "PPIFES"), (r"^PPI m/m", "PPIFIS"),
+    (r"^Retail Sales m/m", "RSAFS"), (r"^Core PCE Price Index m/m", "PCEPILFE"), (r"^PCE Price Index m/m", "PCEPI"),
+    (r"GDP q/q", "A191RL1Q225SBEA"), (r"^Unemployment Claims", "ICSA"), (r"^Durable Goods Orders m/m", "DGORDER"),
+    (r"^New Home Sales", "HSN1F"), (r"^Housing Starts", "HOUST"), (r"^Building Permits", "PERMIT"),
+    (r"^Non-Farm Employment Change", "PAYEMS"), (r"^Unemployment Rate", "UNRATE"), (r"^Industrial Production m/m", "INDPRO"),
+    (r"^Capacity Utilization Rate", "TCU"), (r"^Empire State Manufacturing", "GACDISA066MSFRBNY"),
+    (r"^Philly Fed Manufacturing", "GACDFSA066MSFRBPHI"), (r"UoM Consumer Sentiment", "UMCSENT"),
+    (r"^CB Consumer Confidence", "CONFBOARD"), (r"^Richmond Manufacturing", "RICHMOND"), (r"^Pending Home Sales", "PENDHOME"),
+    (r"NAHB Housing Market", "NAHB"), (r"^Flash Manufacturing PMI", "PMI_MFG"), (r"^Flash Services PMI", "PMI_SVC"),
+    (r"^Business Inventories", "BUSINV"), (r"^Philly Fed Services", "PHILLYSVC"),
+]]
+FF_PT = {
+    "Unemployment Claims": "Pedidos iniciais de subsídio de desemprego", "Crude Oil Inventories": "Inventários de petróleo bruto (EIA)",
+    "Natural Gas Storage": "Inventários de gás natural (EIA)", "Core Durable Goods Orders m/m": "Bens duráveis sem transportes — mensal",
+    "Personal Income m/m": "Rendimento pessoal — mensal", "Personal Spending m/m": "Despesas pessoais — mensal",
+    "Goods Trade Balance": "Balança comercial de bens", "Prelim Wholesale Inventories m/m": "Existências grossistas (prelim.) — mensal",
+    "Revised UoM Consumer Sentiment": "Sentimento do consumidor Michigan — final", "Prelim UoM Consumer Sentiment": "Sentimento do consumidor Michigan — preliminar",
+    "CB Consumer Confidence": "Confiança do consumidor Conference Board", "Richmond Manufacturing Index": "Índice Richmond Fed (indústria)",
+    "Pending Home Sales m/m": "Vendas de casas pendentes — mensal", "Flash Manufacturing PMI": "PMI da indústria S&P Global (flash)",
+    "Flash Services PMI": "PMI de serviços S&P Global (flash)", "ISM Manufacturing PMI": "PMI da indústria ISM", "ISM Services PMI": "PMI de serviços ISM",
+    "JOLTS Job Openings": "Ofertas de emprego JOLTS", "ADP Non-Farm Employment Change": "Emprego privado ADP",
+    "Average Hourly Earnings m/m": "Salário médio por hora — mensal", "FOMC Meeting Minutes": "Atas da reunião do FOMC",
+    "Federal Funds Rate": "Decisão de taxas da Fed", "FOMC Statement": "Comunicado do FOMC", "FOMC Press Conference": "Conferência de imprensa do FOMC",
+    "Core Retail Sales m/m": "Vendas a retalho núcleo — mensal", "Retail Sales m/m": "Vendas a retalho — mensal",
+    "Core PCE Price Index m/m": "PCE núcleo — mensal", "PCE Price Index m/m": "Índice PCE — mensal", "Final GDP q/q": "PIB — 3.ª estimativa (anualizado)",
+    "Prelim GDP q/q": "PIB — 2.ª estimativa (anualizado)", "Advance GDP q/q": "PIB — estimativa adiantada (anualizado)",
+    "Philly Fed Services Index": "Philly Fed — serviços", "NAHB Housing Market Index": "Índice NAHB do mercado imobiliário",
+    "Business Inventories m/m": "Existências das empresas — mensal", "Revised UoM Inflation Expectations": "Expectativas de inflação Michigan (revistas)",
+}
+FF_CAT = [("Inflação", r"cpi|ppi|pce|inflation|price index"), ("Emprego", r"employment|unemployment|jobless|claims|payroll|jolts|earnings"),
+          ("Bancos centrais", r"fomc|fed |federal funds|speaks|powell|minutes"), ("Habitação", r"housing|home|building permits|nahb"),
+          ("Energia", r"crude|oil|gas storage|natural gas"), ("Consumo", r"retail|consumer|sentiment|spending|income"),
+          ("Atividade", r"gdp|pmi|ism|production|manufacturing|durable|inventories|trade|empire|philly|richmond|capacity")]
+
+
+def ff_fmt(v):
+    """'218K' -> '218 mil', '0.3%' -> '0,3%', '1.31M' -> '1,31 M'; texto desconhecido fica igual."""
+    if v is None:
+        return None
+    t = str(v).strip()
+    if not t:
+        return None
+    m = re.fullmatch(r"([<>~]?-?\d+(?:\.\d+)?)([KMBT]?)(%?)", t)
+    if not m:
+        return t
+    n = m.group(1).replace(".", ",")
+    return n + {"K": " mil", "M": " M", "B": " B", "T": " T"}.get(m.group(2), "") + m.group(3)
+
+
+def ff_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": FF_UA, "Accept": "application/json"})
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt == 0:
+                try:
+                    wait = int(e.headers.get("Retry-After", "0") or 0)
+                except ValueError:
+                    wait = 0
+                if 0 < wait <= 45:  # respeita o Retry-After se for curto
+                    time.sleep(wait + 1)
+                    continue
+            raise RuntimeError(f"HTTP {e.code}")
+        except json.JSONDecodeError:
+            raise RuntimeError("resposta não é JSON")
+
+
+def ff_parse(items):
+    out = []
+    for e in items:
+        if not isinstance(e, dict) or e.get("country") != "USD":
+            continue
+        imp = {"High": 3, "Medium": 2, "Low": 1}.get(e.get("impact"))
+        if imp is None or not e.get("title"):
+            continue  # feriados e afins
+        try:
+            dt = datetime.fromisoformat(str(e["date"]))
+        except (KeyError, ValueError):
+            continue
+        t = dt.strftime("%H:%M")
+        key = next((k for rx, k in FF_MAP if rx.search(e["title"])), None)
+        out.append({"d": dt.date().isoformat(), "t": None if t == "00:00" else t, "title": e["title"], "key": key, "imp": imp,
+                    "forecast": ff_fmt(e.get("forecast")), "previous": ff_fmt(e.get("previous")), "actual": ff_fmt(e.get("actual"))})
+    return out
+
+
+def _read_prev(name):
+    try:
+        with open(os.path.join(DATA, name + ".json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def load_ff(today):
+    prev = _read_prev("calendar")
+    prev_ff, ff_at = prev.get("ff") or [], prev.get("ff_at")
+    try:
+        fresh = ff_at and prev_ff and (datetime.now(timezone.utc) - datetime.fromisoformat(ff_at)) < timedelta(hours=FF_REFRESH_HOURS)
+    except ValueError:
+        fresh = False
+    if fresh:
+        return prev_ff, ff_at, None
+    try:
+        items = ff_get(FF_URLS[0])
+        try:
+            items = items + ff_get(FF_URLS[1])  # a semana seguinte pode ainda não existir
+        except Exception:  # noqa: BLE001
+            pass
+        ff = [e for e in ff_parse(items) if today - timedelta(days=3) <= datetime.strptime(e["d"], "%Y-%m-%d").date() <= today + timedelta(days=16)]
+        if not ff:
+            raise RuntimeError("feed sem eventos dos EUA")
+        return ff, now_iso(), None
+    except Exception as e:  # noqa: BLE001
+        return prev_ff, ff_at, f"Forex Factory: {e}" + (" (previsões da última leitura)" if prev_ff else " (sem previsões)")
+
+
+def ff_title_pt(title):
+    if title in FF_PT:
+        return FF_PT[title]
+    m = re.match(r"(.+?) Speaks$", title)
+    return f"Discurso: {m.group(1)}" if m else title
+
+
+def ff_cat(title):
+    low = title.lower()
+    return next((c for c, rx in FF_CAT if re.search(rx, low)), "")
+
+
+def merge_ff(events, ff, fmt_by_key):
+    used = set()
+    for ev in events:
+        ev["src"] = "fred"
+        m = next((f for f in ff if f["d"] == ev["d"] and f["key"] == ev["key"] and id(f) not in used), None)
+        ev["forecast"] = None
+        if m:
+            used.add(id(m))
+            fc = m["forecast"]
+            if fc and fmt_by_key.get(ev["key"]) == "pctm" and re.match(r"^\d", fc):
+                fc = "+" + fc
+            ev["forecast"] = fc
+            if ev["previous"] is None and m["previous"]:
+                ev["previous"] = m["previous"]
+    for f in ff:
+        if id(f) in used:
+            continue
+        events.append({"d": f["d"], "t": f["t"], "key": f["key"], "name": ff_title_pt(f["title"]), "cat": ff_cat(f["title"]),
+                       "imp": f["imp"], "actual": f["actual"], "previous": f["previous"], "forecast": f["forecast"], "ref": None, "src": "ff"})
+    return events
+
+
 def build_calendar(today=None):
     key = os.environ.get("FRED_API_KEY", "").strip()
     if not key:
@@ -460,8 +620,12 @@ def build_calendar(today=None):
             failed.append(f"{ikey}: {str(e)[:80]}")
     if len(failed) > len(CAL_INDICATORS) * 0.7 or not events:
         raise RuntimeError("calendário: demasiadas falhas — " + " | ".join(failed[:6]))
-    events.sort(key=lambda e: (e["d"], e["t"], e["name"]))
-    doc = {"generated_at": now_iso(), "source": "FRED (calendário de releases e séries)", "events": events}
+    ff, ff_at, ff_warn = load_ff(today)
+    if ff_warn:
+        failed.append(ff_warn)
+    events = merge_ff(events, ff, {i[0]: i[6] for i in CAL_INDICATORS})
+    events.sort(key=lambda e: (e["d"], e["t"] or "00:00", e["name"]))
+    doc = {"generated_at": now_iso(), "source": "FRED (valores e datas) + Forex Factory (previsões e eventos)", "ff_at": ff_at, "ff": ff, "events": events}
     if failed:
         doc["failed"] = failed
     return doc
@@ -518,4 +682,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
